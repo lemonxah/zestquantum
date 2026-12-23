@@ -8,7 +8,7 @@ Every device in a PipeWire graph runs at one shared buffer size, the *quantum*, 
 
 ## What it does
 
-- **Tunes automatically.** It tests buffer sizes while your audio plays, works out which device should not be the clock and how much headroom each device needs, and saves the lowest quantum that runs without errors.
+- **Tunes automatically.** It tests the devices you choose together, works out the clock, scheduling mode, period and headroom each device needs, and writes the WirePlumber and PipeWire configuration for the lowest latency that runs without errors.
 - **Shows what is happening now.** The current clock and quantum, and the period, headroom and samples waiting in the buffer of each device.
 - **Shows what went wrong, and when.** Xruns, resyncs, lost devices, USB disconnects and clock changes on one timeline, going back to when the computer started.
 
@@ -16,9 +16,9 @@ This is an early release. The automatic tuning has been tested against simulated
 
 ## Tuning
 
-1. Plug in your devices and play sound through the ones you want to tune. Start the apps you normally use, because they count too.
-2. Choose the lowest quantum to try and press **Tune my hardware**.
-3. Wait two to five minutes. Sound will crackle during the test, and cuts out briefly if WirePlumber has to restart.
+1. Plug in every sound device you want to tune. Idle devices play silence during the test, and microphones are opened but nothing is recorded. Start the audio apps you normally use, because they count too.
+2. Untick any device you do not want to tune, choose the lowest quantum to try, and press **Tune my hardware**.
+3. Wait two to eight minutes. Sound will crackle during the test, and cuts out briefly if WirePlumber has to restart.
 
 If a test fails, a device disconnects, or you press **Stop and restore**, your previous settings come back. If the app is killed during a test, they come back the next time it starts.
 
@@ -26,7 +26,7 @@ If a test fails, a device disconnects, or you press **Stop and restore**, your p
 
 | File in `~/.config` | Contents |
 |---|---|
-| `wireplumber/wireplumber.conf.d/90-zestquantum.conf` | Headroom and clock priority for each device |
+| `wireplumber/wireplumber.conf.d/90-zestquantum.conf` | Scheduling mode, period, headroom and clock priority for each device |
 | `pipewire/pipewire.conf.d/90-zestquantum.conf` | The quantum |
 | `zestquantum/tuning.json` | What was tuned, for later runs and undo |
 

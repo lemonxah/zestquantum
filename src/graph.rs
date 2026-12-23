@@ -12,7 +12,9 @@ pub struct Device {
     pub period: u32,
     pub headroom: u32,
     pub headroom_set: u32,
+    pub period_set: u32,
     pub priority: i64,
+    pub interrupts: bool,
 }
 
 impl Device {
@@ -65,12 +67,12 @@ fn number(props: &Map<String, Value>, key: &str) -> i64 {
     }
 }
 
-fn configured_headroom(info: &Value) -> Option<u32> {
+fn configured(info: &Value, key: &str) -> Option<u32> {
     let sets = info.pointer("/params/Props")?.as_array()?;
     sets.iter()
         .filter_map(|set| set.get("params")?.as_array())
         .flat_map(|list| list.as_chunks::<2>().0)
-        .find(|pair| pair[0] == "api.alsa.headroom")
+        .find(|pair| pair[0] == key)
         .and_then(|pair| pair[1].as_u64())
         .map(|value| value as u32)
 }
@@ -97,8 +99,10 @@ fn read_node(info: &Value) -> Option<Node> {
         path,
         period: number(props, "api.alsa.period-size").max(0) as u32,
         headroom: number(props, "api.alsa.headroom").max(0) as u32,
-        headroom_set: configured_headroom(info).unwrap_or(0),
+        headroom_set: configured(info, "api.alsa.headroom").unwrap_or(0),
+        period_set: configured(info, "api.alsa.period-size").unwrap_or(0),
         priority: number(props, "priority.driver"),
+        interrupts: text(props, "api.alsa.disable-tsched").is_some_and(|value| value == "true"),
         name,
     });
     Some(Node { label, device })
@@ -162,6 +166,12 @@ impl Graph {
         }
     }
 
+    pub fn hardware(&self) -> impl Iterator<Item = (u32, &Device)> {
+        self.nodes
+            .iter()
+            .filter_map(|(id, node)| Some((*id, node.device.as_ref()?)))
+    }
+
     pub fn device_by_alsa(&self, key: &str) -> Option<&Device> {
         self.nodes
             .values()
@@ -186,7 +196,8 @@ mod tests {
                 "props": {"node.name": "alsa_output.x", "node.description": "Headset",
                           "media.class": "Audio/Sink", "api.alsa.path": "hw:0,0",
                           "api.alsa.pcm.card": 0, "api.alsa.period-size": 512,
-                          "api.alsa.headroom": 512, "priority.driver": 1600},
+                          "api.alsa.headroom": 512, "priority.driver": 1600,
+                          "api.alsa.disable-tsched": true},
                 "params": {"Props": [{"volume": 1.0},
                     {"params": ["api.alsa.period-size", 1024, "api.alsa.headroom", 0]}]}}}
         ]));
@@ -194,6 +205,8 @@ mod tests {
         assert_eq!(graph.settings.min_quantum, 16);
         let device = graph.device_by_alsa("hw:0,0p").unwrap();
         assert_eq!((device.headroom, device.headroom_set), (512, 0));
+        assert!(device.interrupts);
+        assert_eq!(device.period_set, 1024);
         graph.apply(&json!([{"id": 7, "info": null}]));
         assert!(graph.nodes.is_empty());
     }

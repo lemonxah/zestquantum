@@ -10,6 +10,8 @@ pub const FOLLOWER_PRIORITY: i64 = 100;
 const HEADROOM_STEP: u32 = 64;
 const HEADROOM_START: u32 = 256;
 const HEADROOM_LIMIT: u32 = 4096;
+const PERIOD_FLOOR: u32 = 128;
+const PERIOD_CEILING: u32 = 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Fix {
@@ -17,6 +19,10 @@ pub struct Fix {
     pub headroom: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timer: bool,
 }
 
 pub type Fixes = BTreeMap<String, Fix>;
@@ -48,6 +54,20 @@ pub fn improve(
     may_move_clock: bool,
 ) -> Fixes {
     let mut next = fixes.clone();
+    let on_interrupts: BTreeSet<_> = devices
+        .iter()
+        .filter(|device| device.interrupts && failures.contains_key(&device.name))
+        .filter(|device| !fixes.get(&device.name).is_some_and(|fix| fix.timer))
+        .map(|device| device.card.as_str())
+        .collect();
+    if !on_interrupts.is_empty() {
+        for device in devices {
+            if device.interrupts && on_interrupts.contains(device.card.as_str()) {
+                next.entry(device.name.clone()).or_default().timer = true;
+            }
+        }
+        return next;
+    }
     let clock = devices
         .iter()
         .find(|device| Some(device.name.as_str()) == clock);
@@ -79,6 +99,34 @@ pub fn improve(
     next
 }
 
+fn period_adds_delay(device: &Device) -> bool {
+    let batch = device.headroom >= device.headroom_set + device.period;
+    device.period > 0 && (device.interrupts || batch)
+}
+
+pub fn shorten(fixes: &Fixes, devices: &[Device], locked: &BTreeSet<String>) -> Fixes {
+    let mut next = fixes.clone();
+    for device in devices {
+        if locked.contains(&device.name) || !period_adds_delay(device) {
+            continue;
+        }
+        let in_use = if device.interrupts {
+            device.period
+        } else {
+            device.period * 2
+        };
+        let current = fixes
+            .get(&device.name)
+            .and_then(|fix| fix.period)
+            .unwrap_or(in_use.max(device.period_set))
+            .min(PERIOD_CEILING);
+        if current / 2 >= PERIOD_FLOOR {
+            next.entry(device.name.clone()).or_default().period = Some(current / 2);
+        }
+    }
+    next
+}
+
 fn quoted(text: &str) -> String {
     serde_json::Value::String(text.to_string()).to_string()
 }
@@ -93,6 +141,12 @@ pub fn wireplumber_config(fixes: &Fixes) -> String {
         );
         if let Some(priority) = fix.priority {
             let _ = writeln!(out, "        priority.driver = {priority}");
+        }
+        if fix.timer {
+            out.push_str("        api.alsa.disable-tsched = false\n");
+        }
+        if let Some(period) = fix.period {
+            let _ = writeln!(out, "        api.alsa.period-size = {period}");
         }
         if let Some(headroom) = fix.headroom {
             let _ = writeln!(out, "        api.alsa.headroom = {headroom}");
@@ -121,8 +175,14 @@ pub fn describe(fixes: &Fixes, before: &Fixes, devices: &[Device]) -> Vec<String
                 .map_or(name.as_str(), |device| device.label.as_str());
             let fix = &fixes[name];
             let mut parts = Vec::new();
+            if fix.timer {
+                parts.push("timer scheduling instead of interrupts".to_string());
+            }
             if fix.priority.is_some() {
                 parts.push("no longer preferred as the clock".to_string());
+            }
+            if let Some(period) = fix.period {
+                parts.push(format!("period of {period} samples"));
             }
             if let Some(headroom) = fix.headroom {
                 parts.push(format!("{headroom} samples of extra headroom"));
@@ -176,6 +236,23 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_scheduling_is_the_first_thing_to_go() {
+        let mut devices = [
+            device("razer_in", "4", 0),
+            device("razer_out", "4", 0),
+            device("maxwell_in", "0", 0),
+        ];
+        devices[0].interrupts = true;
+        devices[1].interrupts = true;
+        let failures = failed(&[("razer_out", 300)]);
+        let first = improve(&Fixes::new(), &failures, &devices, Some("maxwell_in"), true);
+        assert!(first["razer_in"].timer && first["razer_out"].timer);
+        assert_eq!(first["razer_out"].headroom, None);
+        let second = improve(&first, &failures, &devices, Some("maxwell_in"), true);
+        assert_eq!(second["razer_out"].headroom, Some(320));
+    }
+
+    #[test]
     fn a_single_slow_output_only_gets_headroom() {
         let devices = [device("mic", "0", 0), device("out", "1", 512)];
         let fixes = improve(
@@ -205,6 +282,25 @@ mod tests {
     }
 
     #[test]
+    fn periods_shrink_until_the_floor_or_a_lock() {
+        let mut slow = device("slow", "0", 0);
+        slow.period = 512;
+        slow.headroom = 512;
+        let mut plain = device("plain", "1", 0);
+        plain.period = 512;
+        let devices = [slow, plain];
+        let open = BTreeSet::new();
+        let mut fixes = Fixes::new();
+        for expected in [512, 256, 128, 128] {
+            fixes = shorten(&fixes, &devices, &open);
+            assert_eq!(fixes["slow"].period, Some(expected));
+        }
+        assert!(!fixes.contains_key("plain"));
+        let locked = BTreeSet::from(["slow".to_string()]);
+        assert!(shorten(&Fixes::new(), &devices, &locked).is_empty());
+    }
+
+    #[test]
     fn writes_rules_for_wireplumber() {
         let mut fixes = Fixes::new();
         fixes.insert(
@@ -212,11 +308,15 @@ mod tests {
             Fix {
                 headroom: Some(512),
                 priority: Some(100),
+                timer: true,
+                period: Some(256),
             },
         );
         let config = wireplumber_config(&fixes);
         assert!(config.contains("node.name = \"alsa_output.usb-Razer\""));
         assert!(config.contains("api.alsa.headroom = 512"));
         assert!(config.contains("priority.driver = 100"));
+        assert!(config.contains("api.alsa.period-size = 256"));
+        assert!(config.contains("api.alsa.disable-tsched = false"));
     }
 }

@@ -3,6 +3,7 @@ mod control;
 mod graph;
 mod journal;
 mod plan;
+mod probe;
 mod pwtop;
 mod timeline;
 mod tuner;

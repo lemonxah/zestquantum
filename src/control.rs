@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,8 @@ pub struct Saved {
     pub fixes: Fixes,
     #[serde(default)]
     pub force_before: u32,
+    #[serde(default)]
+    pub devices: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -96,6 +99,17 @@ impl Control {
         self.state.join("unfinished.json")
     }
 
+    pub fn written_files(&self) -> Vec<(String, String)> {
+        [RULES_FILE, QUANTUM_FILE]
+            .into_iter()
+            .filter_map(|file| {
+                let path = self.config.join(file);
+                let text = fs::read_to_string(&path).ok()?;
+                Some((path.display().to_string(), text))
+            })
+            .collect()
+    }
+
     pub fn load(&self) -> Saved {
         fs::read_to_string(self.saved_path())
             .ok()
@@ -172,7 +186,11 @@ impl Control {
                 }
                 Ok(())
             }
-            Action::Commit { quantum, fixes } => {
+            Action::Commit {
+                quantum,
+                fixes,
+                devices,
+            } => {
                 let earlier = self.load();
                 let force_before = match earlier.quantum {
                     Some(_) => earlier.force_before,
@@ -182,6 +200,7 @@ impl Control {
                     quantum: Some(quantum),
                     fixes,
                     force_before,
+                    devices: earlier.devices.union(&devices).cloned().collect(),
                 })?;
                 self.finish()
             }
@@ -243,6 +262,8 @@ mod tests {
             Fix {
                 headroom: Some(512),
                 priority: None,
+                timer: false,
+                period: None,
             },
         );
         assert!(control.write_rules(&fixes).unwrap());
@@ -251,6 +272,7 @@ mod tests {
             quantum: Some(64),
             fixes,
             force_before: 32,
+            devices: BTreeSet::new(),
         };
         control.save(&saved).unwrap();
         assert_eq!(control.load(), saved);

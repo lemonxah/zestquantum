@@ -31,7 +31,10 @@ pub fn parse_row(line: &str) -> Option<Row> {
     let id = fields[1].parse().ok()?;
     let after_format = rest.get(18..)?;
     let trimmed = after_format.trim_start();
-    let (follower, name) = match trimmed.strip_prefix("+ ") {
+    let marked = trimmed
+        .strip_prefix("+ ")
+        .or_else(|| trimmed.strip_prefix("= "));
+    let (follower, name) = match marked {
         Some(name) => (true, name),
         None => (false, trimmed),
     };
@@ -68,6 +71,13 @@ mod tests {
         .unwrap();
         assert_eq!(app.name, "World of Warcraft");
         assert!(app.follower);
+
+        let asynchronous = parse_row(
+            "R   63   4800  48000  16.1us   2.7us  0.00  0.00    0    S16LE 2 48000  = player",
+        )
+        .unwrap();
+        assert_eq!(asynchronous.name, "player");
+        assert!(asynchronous.follower);
     }
 
     #[test]

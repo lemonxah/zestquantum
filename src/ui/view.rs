@@ -92,15 +92,31 @@ impl App {
             content = content.push(progress_bar(0.0..=1.0, part).girth(6));
         } else {
             content = content.push(muted(
-                "Tests buffer sizes on what is playing now, works out the clock and headroom for \
-                 each device, then saves the lowest quantum that runs without errors. Takes about \
-                 two to five minutes. Sound will crackle and may cut out briefly.",
+                "Tests the devices you tick at the same time, works out the clock, scheduling, \
+                 period and headroom each one needs, then saves the lowest quantum that runs without errors. \
+                 Idle devices play silence and microphones are opened, but nothing is recorded. \
+                 Takes about two to eight minutes. Sound will crackle and may cut out briefly.",
             ));
+            content = content.push(text("Devices to tune").size(14));
+            for device in snapshot
+                .lines
+                .iter()
+                .filter_map(|line| line.device.as_ref())
+            {
+                let name = device.name.clone();
+                content = content.push(
+                    checkbox(!self.skipped.contains(&device.name))
+                        .label(&device.label)
+                        .on_toggle(move |chosen| Message::Choose(name.clone(), chosen))
+                        .size(16)
+                        .text_size(14),
+                );
+            }
             let goals: Vec<u32> = GOALS
                 .into_iter()
                 .filter(|goal| *goal >= snapshot.settings.min_quantum.min(32))
                 .collect();
-            let ready = !snapshot.busy && snapshot.clock.is_some();
+            let ready = !snapshot.busy && !self.chosen().is_empty();
             let mut controls = row![
                 text("Lowest quantum to try"),
                 pick_list(goals, Some(self.goal), Message::Goal),
@@ -119,9 +135,23 @@ impl App {
                     );
             }
             content = content.push(controls);
+            if snapshot.saved.quantum.is_some() && !snapshot.untuned.is_empty() {
+                content = content.push(
+                    text(format!(
+                        "Not tuned yet: {}. Tune again to include them.",
+                        snapshot.untuned.join(", ")
+                    ))
+                    .size(14)
+                    .color(ACCENT),
+                );
+            }
         }
         match &tuner.outcome {
-            Some(Outcome::Tuned { quantum, changes }) => {
+            Some(Outcome::Tuned {
+                quantum,
+                changes,
+                untested,
+            }) => {
                 content = content.push(
                     text(format!(
                         "Tuned to {quantum} samples ({}) and saved.",
@@ -135,11 +165,33 @@ impl App {
                 for change in changes {
                     content = content.push(text(change).size(14));
                 }
+                if !untested.is_empty() {
+                    content = content.push(
+                        text(format!("Could not be started: {}", untested.join(", ")))
+                            .size(14)
+                            .color(ACCENT),
+                    );
+                }
             }
             Some(Outcome::Failed(reason)) => {
                 content = content.push(text(reason).color(BAD));
             }
             None => {}
+        }
+        if !snapshot.files.is_empty() && !tuner.running() {
+            content = content.push(
+                checkbox(self.show_config)
+                    .label("Show the configuration files")
+                    .on_toggle(Message::ShowConfig)
+                    .size(16)
+                    .text_size(13),
+            );
+            if self.show_config {
+                for (path, contents) in &snapshot.files {
+                    content = content.push(muted(path));
+                    content = content.push(text(contents).size(13).font(iced::Font::MONOSPACE));
+                }
+            }
         }
         for step in &tuner.steps {
             content = content.push(step_line(step));

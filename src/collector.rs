@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::control::{Control, Saved};
 use crate::graph::{Device, Graph, Settings};
 use crate::journal::{self, Fact, UsbNames};
+use crate::probe;
 use crate::pwtop::{self, Row};
 use crate::timeline::{Kind, Timeline};
 use crate::tuner::{Action, Context, Fault, Tuner};
@@ -45,6 +46,8 @@ pub struct Snapshot {
     pub timeline: Timeline,
     pub tuner: Tuner,
     pub saved: Saved,
+    pub untuned: Vec<String>,
+    pub files: Vec<(String, String)>,
     pub busy: bool,
     pub problems: Vec<String>,
 }
@@ -62,7 +65,10 @@ struct State {
     timeline: Timeline,
     faults: Vec<Fault>,
     tuner: Tuner,
+    chosen: BTreeSet<String>,
+    chosen_paths: BTreeSet<String>,
     saved: Saved,
+    files: Vec<(String, String)>,
     problems: BTreeMap<&'static str, String>,
     jobs: usize,
 }
@@ -84,7 +90,7 @@ pub struct Collector {
     pub handle: Handle,
     stop: Arc<AtomicBool>,
     children: Children,
-    worker: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
     control: Control,
 }
 
@@ -162,7 +168,8 @@ impl State {
             let label = node.map_or(row.name.as_str(), |node| node.label.as_str());
             self.timeline
                 .push(at, Kind::Xrun, label, "missed its deadline", added);
-            if self.tuner.running() {
+            let ignored = device.is_some_and(|device| !self.chosen.contains(&device.name));
+            if self.tuner.running() && !ignored {
                 self.faults.push(Fault {
                     at,
                     node: row.name.clone(),
@@ -215,10 +222,18 @@ impl State {
         at: i64,
         run: impl FnOnce(&mut Tuner, &Context) -> Vec<Action>,
     ) -> Vec<Action> {
-        let devices = self.active_devices();
+        let mut devices = self.active_devices();
+        devices.retain(|device| self.chosen.contains(&device.name));
+        let connected: Vec<_> = self
+            .graph
+            .hardware()
+            .filter(|(_, device)| self.chosen.contains(&device.name))
+            .map(|(_, device)| device.clone())
+            .collect();
         let context = Context {
             now: at,
             devices: &devices,
+            connected: &connected,
             clock: self.clock.as_deref(),
             quantum: self.quantum,
             settings: self.graph.settings,
@@ -237,7 +252,11 @@ impl State {
         self.timeline
             .push(at, fact.kind, label, &fact.detail, u64::from(fact.count));
         let counts = matches!(fact.kind, Kind::Xrun | Kind::Resync | Kind::DeviceLost);
-        if live && counts && self.tuner.running() {
+        let chosen = device.as_ref().map_or_else(
+            || self.chosen_paths.contains(&fact.source),
+            |device| self.chosen.contains(&device.name),
+        );
+        if live && counts && chosen && self.tuner.running() {
             self.faults.push(Fault {
                 at,
                 node: device
@@ -290,6 +309,13 @@ impl State {
             timeline: self.timeline.clone(),
             tuner: self.tuner.clone(),
             saved: self.saved.clone(),
+            untuned: self
+                .graph
+                .hardware()
+                .filter(|(_, device)| !self.saved.devices.contains(&device.name))
+                .map(|(_, device)| device.label.clone())
+                .collect(),
+            files: self.files.clone(),
             busy: self.jobs > 0,
             problems: self.problems.values().cloned().collect(),
         }
@@ -313,12 +339,19 @@ impl Handle {
         }
     }
 
-    pub fn tune(&self, goal: u32) {
+    pub fn tune(&self, goal: u32, chosen: BTreeSet<String>) {
         let mut state = lock(&self.state);
         if state.tuner.running() || state.jobs > 0 {
             return;
         }
         state.faults.clear();
+        state.chosen_paths = state
+            .graph
+            .hardware()
+            .filter(|(_, device)| chosen.contains(&device.name))
+            .map(|(_, device)| device.alsa_key())
+            .collect();
+        state.chosen = chosen;
         state.problems.remove("control");
         let fixes = state.saved.fixes.clone();
         let actions = state.with_tuner(now(), |tuner, context| tuner.start(goal, fixes, context));
@@ -329,6 +362,19 @@ impl Handle {
         let mut state = lock(&self.state);
         let actions = state.tuner.cancel("Stopped.");
         self.submit_actions(&mut state, actions);
+    }
+
+    fn to_wake(&self) -> Vec<(u32, Device)> {
+        let state = lock(&self.state);
+        if !state.tuner.running() {
+            return Vec::new();
+        }
+        state
+            .graph
+            .hardware()
+            .filter(|(_, device)| state.chosen.contains(&device.name))
+            .map(|(id, device)| (id, device.clone()))
+            .collect()
     }
 
     pub fn undo(&self) {
@@ -362,6 +408,7 @@ fn work(handle: &Handle, control: &Control, jobs: &Receiver<Job>, stop: &AtomicB
         let mut state = lock(&handle.state);
         state.jobs = state.jobs.saturating_sub(1);
         state.saved = control.load();
+        state.files = control.written_files();
         if let Err(error) = result {
             state.problems.insert("control", error);
             if !reverting {
@@ -382,7 +429,8 @@ fn follow(
     mut read: impl FnMut(Box<dyn Read>),
 ) {
     while !stop.load(Ordering::Relaxed) {
-        let spawned = Command::new(program)
+        let spawned = Command::new("stdbuf")
+            .args(["-oL", program])
             .args(arguments)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
@@ -422,7 +470,7 @@ fn read_frames(handle: &Handle, output: Box<dyn Read>) {
     for line in BufReader::new(output).lines() {
         let Ok(line) = line else { break };
         if !pwtop::is_header(&line) {
-            rows.extend(pwtop::parse_row(&line));
+            rows.extend(pwtop::parse_row(&line).filter(|row| row.name != probe::NAME));
             continue;
         }
         headers += 1;
@@ -472,11 +520,13 @@ impl Collector {
     pub fn start() -> Self {
         let control = Control::from_env();
         let (jobs, inbox) = channel();
+        let recovered = control.recover();
         let mut state = State {
             saved: control.load(),
+            files: control.written_files(),
             ..State::default()
         };
-        if let Err(error) = control.recover() {
+        if let Err(error) = recovered {
             state.problems.insert("control", error);
         }
         let handle = Handle {
@@ -489,6 +539,16 @@ impl Collector {
         let worker = {
             let (handle, control, stop) = (handle.clone(), control.clone(), stop.clone());
             thread::spawn(move || work(&handle, &control, &inbox, &stop))
+        };
+        let waker = {
+            let (handle, stop) = (handle.clone(), stop.clone());
+            thread::spawn(move || {
+                let mut probes = probe::Probes::default();
+                while !stop.load(Ordering::Relaxed) {
+                    probes.keep(&handle.to_wake());
+                    thread::sleep(Duration::from_millis(400));
+                }
+            })
         };
         let spawn = |body: fn(Handle, Arc<AtomicBool>, Children)| {
             let (handle, stop, children) = (handle.clone(), stop.clone(), children.clone());
@@ -555,7 +615,7 @@ impl Collector {
             handle,
             stop,
             children,
-            worker: Some(worker),
+            workers: vec![worker, waker],
             control,
         }
     }
@@ -567,7 +627,7 @@ impl Drop for Collector {
         for child in lock(&self.children).iter_mut() {
             let _ = child.kill();
         }
-        if let Some(worker) = self.worker.take() {
+        for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
         if let Err(error) = self.control.recover() {
@@ -627,6 +687,38 @@ mod tests {
     }
 
     #[test]
+    fn only_chosen_devices_are_judged() {
+        let mut state = State::default();
+        let node = |id: u32, name: &str| {
+            serde_json::json!({"id": id, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "node.name": name, "media.class": "Audio/Sink",
+                "api.alsa.path": format!("hw:{id},0")}}})
+        };
+        state
+            .graph
+            .apply(&serde_json::json!([node(1, "wanted"), node(2, "other")]));
+        state.chosen = BTreeSet::from(["wanted".to_string()]);
+        state.with_tuner(0, |tuner, context| {
+            assert_eq!(context.connected.len(), 1);
+            tuner.start(1024, Default::default(), context)
+        });
+        let frame = |errors| {
+            vec![
+                row(1, "wanted", false, errors),
+                row(2, "other", true, errors),
+            ]
+        };
+        state.take_frame(frame(0), 1);
+        state.take_frame(frame(3), 2);
+        let resync =
+            "spa.alsa: hw:2,0p: follower avail:1 delay:1 target:9 thr:1, resync (0 suppressed)";
+        state.take_fact(journal::audio_fact(resync).unwrap(), 3, true);
+        assert_eq!(state.faults.len(), 1);
+        assert_eq!(state.faults[0].node, "wanted");
+        assert_eq!(state.timeline.iter().count(), 3);
+    }
+
+    #[test]
     #[ignore = "reads the running PipeWire server"]
     fn live_snapshot() {
         let collector = Collector::start();
@@ -643,5 +735,46 @@ mod tests {
             println!("{event:?}");
         }
         assert!(!snapshot.lines.is_empty());
+    }
+
+    #[test]
+    #[ignore = "tunes a private PipeWire server, only where no sound card is visible"]
+    fn tunes_a_private_server() {
+        assert!(!std::path::Path::new("/dev/snd").exists());
+        let collector = Collector::start();
+        thread::sleep(Duration::from_secs(4));
+        let names = |snapshot: &Snapshot| -> BTreeSet<String> {
+            snapshot
+                .lines
+                .iter()
+                .filter_map(|line| Some(line.device.as_ref()?.name.clone()))
+                .collect()
+        };
+        let mut chosen = names(&collector.handle.snapshot());
+        assert_eq!(chosen.len(), 3);
+        chosen.remove("left-out");
+        collector.handle.tune(512, chosen.clone());
+        let mut active = BTreeSet::new();
+        for _ in 0..75 {
+            thread::sleep(Duration::from_secs(1));
+            let snapshot = collector.handle.snapshot();
+            active.extend(
+                snapshot
+                    .lines
+                    .iter()
+                    .filter(|line| line.running)
+                    .filter_map(|line| Some(line.device.as_ref()?.name.clone())),
+            );
+            if !snapshot.tuner.running() && !snapshot.busy {
+                break;
+            }
+        }
+        let snapshot = collector.handle.snapshot();
+        println!("{:?} {:?}", snapshot.tuner.outcome, snapshot.problems);
+        println!("{:?} {:?}", snapshot.tuner.steps, snapshot.saved);
+        assert_eq!(active, chosen);
+        assert_eq!(snapshot.saved.quantum, Some(512));
+        assert_eq!(snapshot.saved.devices, chosen);
+        assert_eq!(snapshot.untuned, ["left-out (output)"]);
     }
 }
