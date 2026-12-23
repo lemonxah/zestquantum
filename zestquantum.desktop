@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ZestQuantum
+Comment=Find the lowest stable audio latency for your hardware
+Exec=zestquantum
+Icon=audio-card
+Terminal=false
+Categories=AudioVideo;Audio;Settings;
+Keywords=pipewire;latency;quantum;xrun;audio;
